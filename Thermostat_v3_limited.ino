@@ -6,6 +6,7 @@
 */
 
 //Includes
+#include <ArduinoOTA.h>
 #include <DallasTemperature.h>
 #include <HTTPClient.h>
 #include <icons_wt32.h>
@@ -61,7 +62,7 @@ enum ERROR_T {
 #endif
 
 //Global variables
-const float transmOffset[NROFTRANSM] = { 8.0, -2.0, 0.0 };
+const float transmOffset[NROFTRANSM] = { 0.0, -2.0, 0.0 };  // [0] temptransmitter: 2026-12-27 óta a valós hőmérsékletet küldi
 
 float waterTemperature;
 float actualTemperature = 22.5;
@@ -112,17 +113,19 @@ void GetWaterTemp() {
 
 void ReadTransmitter() {
   HTTPClient hclient;
-  static float lastvalidtransTemp[NROFTRANSM];
+  static float lastvalidtransTemp[NROFTRANSM] = { 22.5, 22.5, 22.5 };  // indulás után ne 0.0 legyen a tartalék
   static int transmErrorcounter[NROFTRANSM] = { 0, 0 };
 
   for (int i = 0; i < NROFTRANSM; i++) {
     hclient.begin(host[i]);
     hclient.setConnectTimeout(500);
-    if (HTTP_CODE_OK == hclient.GET()) {
+    int code = hclient.GET();
+    if (HTTP_CODE_OK == code) {
       transData[i] = hclient.getString().toFloat();
     } else {
       transData[i] = 0.0;
     }
+    Serial.printf("DIAG transm[%d] %s -> HTTP %d, nyers=%.1f, offset=%.1f\n", i, host[i], code, transData[i], transmOffset[i]);
     hclient.end();
     if ((transData[i] < 10.0) || transData[i] > 84.0) {
       transData[i] = lastvalidtransTemp[i];
@@ -282,12 +285,39 @@ void ManageHeating() {
         break;
       }
   }
+  Serial.printf("DIAG heat: state=%d last=%d R1(%d)=%d R2(%d)=%d actual=%.2f set=%.2f kitchen=%.2f setFloor=%.2f flame=%d water=%.1f\n",
+                heatstate, laststate, RELAYPIN1, digitalRead(RELAYPIN1), RELAYPIN2, digitalRead(RELAYPIN2),
+                actualTemperature, setValue, kitchenTemp, setFloorTemp, flameON, waterTemperature);
+}
+
+// DIAG: kazán-diagnosztika soros portra (percenként)
+void BoilerDiag() {
+  unsigned long r = ot.sendRequest(ot.buildSetBoilerStatusRequest(boilerON, 1, 0, 0, 0));
+  Serial.printf("DIAG status: %s", OpenTherm::statusToString(ot.getLastResponseStatus()));
+  if (ot.isValidResponse(r)) {
+    byte f = r & 0xFF;
+    Serial.printf(" fault=%d CH=%d DHW=%d flame=%d diag=%d", f & 1, (f >> 1) & 1, (f >> 2) & 1, (f >> 3) & 1, (f >> 6) & 1);
+  }
+  Serial.println();
+  r = ot.sendRequest(OpenTherm::buildRequest(OpenThermMessageType::READ_DATA, OpenThermMessageID::ASFflags, 0));
+  if (ot.isValidResponse(r)) {
+    byte a = (r >> 8) & 0xFF;
+    Serial.printf("DIAG ASF: flags=0x%02X (service=%d lockout=%d lowWater=%d gasFlame=%d airPress=%d overTemp=%d) OEM=%u\n",
+                  a, a & 1, (a >> 1) & 1, (a >> 2) & 1, (a >> 3) & 1, (a >> 4) & 1, (a >> 5) & 1, (unsigned)(r & 0xFF));
+  } else {
+    Serial.printf("DIAG ASF: %s\n", OpenTherm::statusToString(ot.getLastResponseStatus()));
+  }
+  r = ot.sendRequest(OpenTherm::buildRequest(OpenThermMessageType::READ_DATA, OpenThermMessageID::OEMDiagnosticCode, 0));
+  if (ot.isValidResponse(r)) Serial.printf("DIAG OEMdiag: %u\n", OpenTherm::getUInt(r));
+  else Serial.printf("DIAG OEMdiag: %s\n", OpenTherm::statusToString(ot.getLastResponseStatus()));
+  Serial.printf("DIAG Tboiler=%.1f Tret=%.1f boilerON=%d req=%.1f\n", ot.getBoilerTemperature(), ot.getReturnTemperature(), boilerON, temperatureRequest);
 }
 
 void MainTask() {
   GetWaterTemp();
   ReadTransmitter();
   ManageHeating();
+  BoilerDiag();
 }
 
 void IRAM_ATTR handleInterrupt() {
@@ -394,6 +424,7 @@ void ErrorManager(ERROR_T errorID, int errorCounter, int errorLimit) {
 void setup() {
   D_SerialBegin(115200)
     delay(100);
+  Serial.printf("DIAG boot: reset reason=%d (1=power-on, 3=sw, 4=panic, 5/6/7=watchdog, 9=brownout)\n", (int)esp_reset_reason());
   pinMode(RELAYPIN1, OUTPUT);
   pinMode(RELAYPIN2, OUTPUT);
   pinMode(WATERPIN, INPUT);
@@ -419,11 +450,31 @@ void setup() {
     }
   }
 
+  ArduinoOTA.setHostname("thermostat");
+  ArduinoOTA.setPassword(otaPassword);
+  ArduinoOTA.onStart([]() {  // frissítés alatt a loop() úgyis áll, a kazán álljon le
+    digitalWrite(RELAYPIN1, 0);
+    digitalWrite(RELAYPIN2, 0);
+  });
+  ArduinoOTA.begin();
+
   ot.begin(handleInterrupt);
-  mainTimer.attach_ms(MAINTIMER, MainTask);
-  otTimer.attach_ms(OTTIMER, ProcessOpenTherm);
   MainTask();
 }
 
+// A vezérlés a loop()-ban fut (core 1), nem Ticker-ben: az OpenTherm sendRequest() foglaltan vár,
+// az esp_timer taszkban (core 0) ez kiéheztette az IDLE0-t -> task watchdog reset fűtés közben.
 void loop() {
+  static unsigned long lastMain = millis();
+  static unsigned long lastOT = millis();
+  ArduinoOTA.handle();
+  if (millis() - lastOT >= OTTIMER) {
+    lastOT = millis();
+    ProcessOpenTherm();
+  }
+  if (millis() - lastMain >= MAINTIMER) {
+    lastMain = millis();
+    MainTask();
+  }
+  delay(10);
 }

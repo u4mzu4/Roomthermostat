@@ -33,7 +33,8 @@
 
 const char* ssid      = "DarpAsusNet_2.4";
 const char* password  = "";
-const char* host[NROFTRANSM]      = {"http://192.168.1.66/","http://192.168.1.78/", "http://192.168.1.110/"}; //Temperature transmitter
+const char* otaPassword = "";   // OTA-jelszó (helyben töltsd ki)
+const char* host[NROFTRANSM]      = {"http://192.168.1.193/","http://192.168.1.78/", "http://192.168.1.110/"}; //Temperature transmitter
 
 const unsigned char holiday_bits[] PROGMEM = {
    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
